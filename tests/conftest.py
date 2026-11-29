@@ -191,3 +191,10 @@ def create_record(
     assert response.status_code == 201, response.text
     result: dict[str, Any] = response.json()
     return result
+
+
+@pytest.fixture(autouse=True)
+def _no_live_heartbeat(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A shell with the real MONITOR_URL / HEARTBEAT_TOKEN must never post test runs to the live Worker.
+    monkeypatch.delenv("MONITOR_URL", raising=False)
+    monkeypatch.delenv("HEARTBEAT_TOKEN", raising=False)
