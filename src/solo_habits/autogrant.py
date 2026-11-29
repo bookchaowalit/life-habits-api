@@ -195,7 +195,61 @@ def run(http: Http, today: date, days: int, *, dry_run: bool) -> dict[str, Any]:
     return counts
 
 
+HEARTBEAT_JOB = "habits-autogrant"  # the Railway service name
+
+
+def heartbeat(ok: bool, failed: list[str], env: Any = None) -> None:
+    """Report this run to the uptime Worker (MONITOR_URL + HEARTBEAT_TOKEN); never raises."""
+    env = os.environ if env is None else env
+    url, token = env.get("MONITOR_URL"), env.get("HEARTBEAT_TOKEN")
+    if not url or not token:
+        return
+    try:
+        if urllib.parse.urlsplit(url).scheme != "https":
+            print(
+                json.dumps(
+                    {
+                        "event": "heartbeat.refused",
+                        "reason": "MONITOR_URL must be https",
+                    }
+                )
+            )
+            return
+        request = urllib.request.Request(
+            f"{url.rstrip('/')}/heartbeat/{HEARTBEAT_JOB}",
+            data=json.dumps({"ok": ok, "failed": failed}).encode(),
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                "User-Agent": "solo-habits-autogrant",  # the edge WAF answers 403 to Python-urllib
+            },
+            method="POST",
+        )
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=15):
+            pass
+    except Exception as exc:  # noqa: BLE001 - a lost heartbeat never changes the run
+        print(json.dumps({"event": "heartbeat.failed", "error": type(exc).__name__}))
+
+
 def main(argv: list[str] | None = None) -> int:
+    """The cron entry: run, then report heartbeat habits-autogrant (config = exit 2, run = exit 1)."""
+    dry = "--dry-run" in (sys.argv[1:] if argv is None else argv)
+    try:
+        code = _main(argv)
+    except SystemExit as exc:
+        if exc.code not in (None, 0) and not dry:
+            heartbeat(False, ["config"])
+        raise
+    except Exception:
+        if not dry:
+            heartbeat(False, ["crash"])
+        raise
+    if not dry:
+        heartbeat(code == 0, [] if code == 0 else ["config"] if code == 2 else ["run"])
+    return code
+
+
+def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="habits-autogrant", description=__doc__.splitlines()[0]
     )
