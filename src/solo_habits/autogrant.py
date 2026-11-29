@@ -23,6 +23,7 @@ goes to stdout; nothing secret is printed. Exit 0 on success (including zero hab
 """
 
 import argparse
+import contextlib
 import http.client
 import json
 import os
@@ -198,6 +199,13 @@ def run(http: Http, today: date, days: int, *, dry_run: bool) -> dict[str, Any]:
 HEARTBEAT_JOB = "habits-autogrant"  # the Railway service name
 
 
+def _hb_log(event: dict[str, str]) -> None:
+    with contextlib.suppress(
+        Exception
+    ):  # a closed stdout must not change the run either
+        print(json.dumps(event))
+
+
 def heartbeat(ok: bool, failed: list[str], env: Any = None) -> None:
     """Report this run to the uptime Worker (MONITOR_URL + HEARTBEAT_TOKEN); never raises."""
     env = os.environ if env is None else env
@@ -206,13 +214,8 @@ def heartbeat(ok: bool, failed: list[str], env: Any = None) -> None:
         return
     try:
         if urllib.parse.urlsplit(url).scheme != "https":
-            print(
-                json.dumps(
-                    {
-                        "event": "heartbeat.refused",
-                        "reason": "MONITOR_URL must be https",
-                    }
-                )
+            _hb_log(
+                {"event": "heartbeat.refused", "reason": "MONITOR_URL must be https"}
             )
             return
         request = urllib.request.Request(
@@ -228,12 +231,16 @@ def heartbeat(ok: bool, failed: list[str], env: Any = None) -> None:
         with urllib.request.build_opener(_NoRedirect).open(request, timeout=15):
             pass
     except Exception as exc:  # noqa: BLE001 - a lost heartbeat never changes the run
-        print(json.dumps({"event": "heartbeat.failed", "error": type(exc).__name__}))
+        _hb_log({"event": "heartbeat.failed", "error": type(exc).__name__})
 
 
 def main(argv: list[str] | None = None) -> int:
     """The cron entry: run, then report heartbeat habits-autogrant (config = exit 2, run = exit 1)."""
-    dry = "--dry-run" in (sys.argv[1:] if argv is None else argv)
+    # argparse also accepts an abbreviation (--dry): any prefix of --dry-run counts.
+    dry = any(
+        len(a) > 2 and "--dry-run".startswith(a)
+        for a in (sys.argv[1:] if argv is None else argv)
+    )
     try:
         code = _main(argv)
     except SystemExit as exc:
