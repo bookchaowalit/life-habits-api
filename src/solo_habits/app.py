@@ -225,6 +225,13 @@ class Items(BaseModel):
     items: list[dict[str, Any]]
 
 
+class Receipt(BaseModel):
+    """What a write returns to a caller who may write but not read (no stored values)."""
+
+    id: int
+    version: int
+
+
 class LogResult(BaseModel):
     outcome: Literal["created", "updated", "unchanged"]
     log: dict[str, Any]
@@ -503,6 +510,18 @@ def create_app(
         finally:
             conn.rollback()
             conn.close()
+
+    def readable(caller: Principal, kind: Kind, record_id: int) -> bool:
+        """May the caller read this record? Asked after a committed write, so a refusal or an
+        outage only makes the answer smaller (a Receipt), never turns the write into an error."""
+        try:
+            return platform.decide(
+                caller.token,
+                caller.channel,
+                Action(kind.permission("read"), kind.name, str(record_id)),
+            )
+        except (Denied, PlatformUnavailable):
+            return False
 
     def allow(
         caller: Principal,
@@ -916,7 +935,7 @@ def create_app(
         @app.post(
             f"/v1/{plural}",
             status_code=201,
-            response_model=model,
+            response_model=model | Receipt,
             name=f"create_{kind.name}",
         )
         def create(
@@ -983,11 +1002,13 @@ def create_app(
                 idempotency_key=idempotency_key,
             )
             publish_soon(background, caller)
-            return model(**row)
+            if readable(caller, kind, row["id"]):
+                return model(**row)
+            return Receipt(id=row["id"], version=row["version"])
 
         @app.patch(
             f"/v1/{plural}/{{record_id}}",
-            response_model=model,
+            response_model=model | Receipt,
             name=f"update_{kind.name}",
         )
         def update(
@@ -1040,7 +1061,9 @@ def create_app(
                 caller, kind, op, precheck=(kind.permission("write"), str(record_id))
             )
             publish_soon(background, caller)
-            return model(**row)
+            if readable(caller, kind, row["id"]):
+                return model(**row)
+            return Receipt(id=row["id"], version=row["version"])
 
         @app.delete(
             f"/v1/{plural}/{{record_id}}", status_code=204, name=f"delete_{kind.name}"
@@ -1171,8 +1194,12 @@ def create_app(
             outcome, row = write(
                 caller, kind, op, precheck=(kind.permission("write"), str(record_id))
             )
+            if readable(caller, kind, record_id):
+                return LogResult(
+                    outcome=outcome, log=log_out(**row).model_dump(mode="json")
+                )
             return LogResult(
-                outcome=outcome, log=log_out(**row).model_dump(mode="json")
+                outcome=outcome, log={"id": row["id"], "version": row["version"]}
             )
 
         @app.delete(
