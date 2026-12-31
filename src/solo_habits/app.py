@@ -412,12 +412,22 @@ class Plan:
     result: Any
 
 
+# Every table the API reads, in one statement that fetches no rows.
+READINESS_SQL = (
+    "(SELECT 1 FROM habits.habits LIMIT 0)"
+    " UNION ALL (SELECT 1 FROM habits.habit_logs LIMIT 0)"
+    " UNION ALL (SELECT 1 FROM habits.routines LIMIT 0)"
+    " UNION ALL (SELECT 1 FROM habits.routine_logs LIMIT 0)"
+)
+
+
 def create_app(
     connect: Callable[[], psycopg.Connection[Any]],
     verifier: TokenVerifier,
     platform: Platform,
     publisher_token: Callable[[], str | None] = lambda: None,
     gateway: GatewayCheck | None = None,
+    readiness_connect: Callable[[], psycopg.Connection[Any]] | None = None,
 ) -> FastAPI:
     app = FastAPI(title="Habits API", version="1.0.0", description=__doc__)
 
@@ -1236,6 +1246,26 @@ def create_app(
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    connect_probe = readiness_connect or connect
+
+    @app.get("/readyz", responses={503: {"description": "Database unavailable"}})
+    def ready(response: Response) -> dict[str, str]:
+        """200 when the API role reaches this cell's tables, 503 when not; reads no rows and says nothing else.
+
+        It wakes a sleeping database: the uptime monitor stays on /health, only the weekly quality check asks this.
+        """
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            with connect_probe() as conn, conn.transaction():
+                conn.execute("SET TRANSACTION READ ONLY")
+                conn.execute("SET LOCAL statement_timeout = '2s'")
+                conn.execute(READINESS_SQL)
+        except (psycopg.Error, SystemExit):
+            # SystemExit: HostedCluster has no URL for the role. Neither reason reaches the caller.
+            response.status_code = 503
+            return {"status": "not_ready"}
+        return {"status": "ready"}
+
     register(
         HABIT,
         "habits",
@@ -1282,6 +1312,7 @@ def main() -> None:
         HttpPlatform(platform_url),
         publisher_token=lambda: os.environ.get("HABITS_PUBLISHER_TOKEN") or None,
         gateway=GatewayCheck.from_env(),
+        readiness_connect=lambda: cluster.connect("habits_api", connect_timeout=5),
     )
     uvicorn.run(
         app,
